@@ -76,7 +76,6 @@ cat /proc/sys/net/ipv4/ip_local_port_range
 
 ## 2. Traffic Flow Through Infrastructure
 
-```
 ### Cloud Provider Load Balancers
 
 Major cloud providers offer both L4 and L7 load balancers:
