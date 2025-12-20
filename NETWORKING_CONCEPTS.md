@@ -6,17 +6,11 @@
 
 > **When an application behind a load balancer, reverse proxy, or CDN responds to a request, how does the response find its way back to the original client?**
 
-**Answer**: Connection tracking (conntrack) at each hop stores the mapping between source and destination ports, then reverses it on return traffic.
+**Answer**: This is fundamental to how TCP works. When a client initiates a connection, it selects a random **ephemeral port** (e.g., 54321) as its source port. The server responds to this exact port—it's the only way the OS knows which application should receive the response.
 
-───────────────────────────────────────────────────────────────────────────────
+At each network hop (load balancer, proxy, NAT), **connection tracking (conntrack)** stores the mapping between the original 5-tuple and the translated one. When the response arrives, conntrack reverses the translation, ensuring packets flow back through the same path to the correct ephemeral port on the originating machine.
 
-## Table of Contents
 
-1. [TCP Connection Fundamentals](#1-tcp-connection-fundamentals)
-2. [Traffic Flow Through Infrastructure](#2-traffic-flow-through-infrastructure)
-3. [Connection Tracking & NAT](#3-connection-tracking--nat)
-4. [Failure Modes](#4-failure-modes)
-5. [Debugging Quick Reference](#5-debugging-quick-reference)
 
 ───────────────────────────────────────────────────────────────────────────────
 
@@ -37,7 +31,7 @@ Every TCP connection is uniquely identified by:
 ┌──────────────────┬──────────────────┬──────────────────┬──────────────────┬─────────┐
 │     src_ip       │    src_port      │     dst_ip       │    dst_port      │ proto   │
 ├──────────────────┼──────────────────┼──────────────────┼──────────────────┼─────────┤
-│  192.168.1.100   │      54321       │    10.0.0.50     │       8080       │   TCP   │
+│  192.168.1.100   │      54321       │    10.0.0.50     │       443        │   TCP   │
 │     (client)     │   (ephemeral)    │    (server)      │   (well-known)   │         │
 └──────────────────┴──────────────────┴──────────────────┴──────────────────┴─────────┘
 ```
@@ -71,7 +65,7 @@ cat /proc/sys/net/ipv4/ip_local_port_range
 │      │                          │                             │         │
 │      │                          │   Leg 2: Proxy→Backend      │         │
 │      │                          ├─────────────────────────────►         │
-│      │                          │  :49152 ─────────────────► :8080      │
+│      │                          │  :49152 ─────────────────► :443       │
 │      │                          │                             │         │
 └─────────────────────────────────────────────────────────────────────────┘
 
@@ -82,81 +76,98 @@ cat /proc/sys/net/ipv4/ip_local_port_range
 
 ## 2. Traffic Flow Through Infrastructure
 
-### Load Balancer Modes
+```
+### Cloud Provider Load Balancers
 
-| Mode           | How Response Returns    | LB Tracks State? | Backend Sees Client IP? |
-|----------------|-------------------------|------------------|-------------------------|
-| **L4 SNAT**    | Through LB (reverse NAT)| Yes              | No - sees LB IP         |
-| **L4 DSR**     | Direct to client        | No               | Yes - original IP       |
-| **L7 Proxy**   | Through LB              | Yes              | Via X-Forwarded-For     |
+Major cloud providers offer both L4 and L7 load balancers:
+
+| Provider  | L4 (Network)                | L7 (Application) |
+|-----------|-----------------------------|------------------|
+| **AWS**   | NLB (Network Load Balancer) | ALB (Application Load Balancer) |
+| **GCP**   | Network Load Balancer       | HTTP(S) Load Balancer |
+| **Azure** | Azure Load Balancer         | Application Gateway |
 
 ───────────────────────────────────────
 
-#### L4 SNAT (Most Common)
+#### L7 Load Balancers (AWS ALB, GCP HTTP LB, Azure App Gateway)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                           L4 SNAT FLOW                                  │
+│                    L7 CLOUD LOAD BALANCER                               │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
-│  REQUEST:                                                               │
-│  ─────────────────────────────────────────────────────────────────►     │
-│  Client:54321 ──► LB:80    ──►    LB:49152 ──► Backend:8080             │
+│   Connection 1                      Connection 2                        │
+│   (Client → LB)                     (LB → Target)                       │
 │                                                                         │
-│  RESPONSE:                                                              │
-│  ◄─────────────────────────────────────────────────────────────────     │
-│  Client:54321 ◄── LB:80    ◄──    LB:49152 ◄── Backend:8080             │
+│   Client:54321 ──► LB:443           LB:ephemeral ──► Backend:443        │
+│         │                                  │                            │
+│         ▼                                  ▼                            │
+│   ┌────────────────────┐           ┌──────────────┐                     │
+│   │ TLS Termination    |           │ New TCP      │                     │
+│   │ HTTP Parsing       |           │ Connection   │                     │
+│   │ Path/Host Routing  |           │ Pooling      │                     │
+│   └────────────────────┘           └──────────────┘                     │
+│                                                                         │
+│   Headers added to backend request:                                     │
+│   • X-Forwarded-For: <client-ip>                                        │
+│   • X-Forwarded-Proto: https                                            │
+│   • X-Forwarded-Port: 443                                               │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
+```
 
-The LB performs Source NAT—it uses its own ephemeral port (49152) when
-connecting to the backend, then maps responses back.
+> **Key Point**: Backend never sees the client's IP directly—it's always in headers. Your app must parse `X-Forwarded-For` to log real client IPs.
+
+───────────────────────────────────────
+
+#### L4 Load Balancers (AWS NLB, GCP Network LB, Azure LB)
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    L4 CLOUD LOAD BALANCER                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│   MODE 1: NAT (Default for most)                                        │
+│   ───────────────────────────────                                       │
+│   Client:54321 ──► LB:443 ──► LB:ephemeral ──► Backend:443              │
+│   • Backend sees LB's IP as source                                      │
+│   • Use Proxy Protocol for client IP                                    │
+│                                                                         │
+│   MODE 2: Client IP Preservation (AWS NLB with instance targets)        │
+│   ────────────────────────────────────────────────────────────────      │
+│   Client:54321 ──► LB:443 ──► (routes packet) ──► Backend:443           │
+│   • Backend sees client's real IP                                       │
+│   • Requires proper security group/firewall rules                       │
+│                                                                         │
+│   MODE 3: DSR / Direct Return                                           │
+│   ───────────────────────────                                           │
+│   Request:  Client ──► LB ──► Backend                                   │
+│   Response: Client ◄──────── Backend (bypasses LB)                      │
+│   • Lowest latency for responses                                        │
+│   • Backend needs VIP on loopback                                       │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ───────────────────────────────────────
 
-#### L4 DSR (Direct Server Return)
+#### When to Use L4 vs L7
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                           L4 DSR FLOW                                   │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  REQUEST:                                                               │
-│  ─────────────────────────────────────────────────────────────────►     │
-│  Client:54321 ──► LB:80  ──► (MAC rewrite) ──► Backend:8080             │
-│                                                                         │
-│  RESPONSE:                                                              │
-│  ◄──────────────────────────────────────────── (bypasses LB!)           │
-│  Client:54321 ◄─────────────────────────────── Backend:8080             │
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────────┘
-
-Response goes directly from backend to client. Backend must have the VIP
-configured on its loopback interface.
-```
-
-───────────────────────────────────────
-
-#### L7 Proxy (Application Layer)
-
-> Full HTTP termination. **Two completely separate TCP connections:**
-
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                          L7 PROXY FLOW                                  │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│   Connection 1              Connection 2                                │
-│  ┌────────────┐            ┌────────────┐                               │
-│  │ Client ◄─► │            │ LB ◄────► │                                │
-│  │     LB     │            │   Backend  │                               │
-│  └────────────┘            └────────────┘                               │
-│                                                                         │
-│  • TLS terminated here     • Plain HTTP                                 │
-│                            • X-Forwarded-For header added               │
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────┬───────────────────────────────────────┐
+│           USE L4 (NLB)              │           USE L7 (ALB)                │
+├─────────────────────────────────────┼───────────────────────────────────────┤
+│ • Non-HTTP protocols (TCP, UDP)     │ • HTTP/HTTPS routing                  │
+│ • Extreme performance (millions RPS)│ • Path-based routing (/api, /static)  │
+│ • Static IP requirements            │ • Host-based routing (multi-tenant)   │
+│ • TLS passthrough needed            │ • WebSocket support                   │
+│ • Preserve client IP at network     │ • WAF integration                     │
+│   layer                             │ • Authentication (OIDC, Cognito)      │
+├─────────────────────────────────────┼───────────────────────────────────────┤
+│ Ephemeral port usage: LOW           │ Ephemeral port usage: HIGHER          │
+│ (preserves or NATs once)            │ (new connection per request*)         │
+└─────────────────────────────────────┴───────────────────────────────────────┘
+                                      * mitigated by connection pooling
 ```
 
 ### CDN Edge Behavior
@@ -186,19 +197,6 @@ configured on its loopback interface.
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### Reverse Proxy (nginx/HAProxy)
-
-Two separate connections with **connection pooling**:
-
-```nginx
-upstream backend {
-    server 10.0.0.50:8080;
-    keepalive 32;  # Connection pool size
-}
-```
-
-> **Performance Tip**: With `keepalive`, the proxy reuses backend connections across multiple client requests, significantly reducing ephemeral port consumption.
-
 ───────────────────────────────────────────────────────────────────────────────
 
 ## 3. Connection Tracking & NAT
@@ -212,8 +210,8 @@ Linux connection tracking maintains a table of all connections:
 conntrack -L
 
 # Example entry:
-# tcp ESTABLISHED src=192.168.1.100 dst=10.0.0.50 sport=54321 dport=8080
-#                 src=10.0.0.50 dst=192.168.1.100 sport=8080 dport=54321
+# tcp ESTABLISHED src=192.168.1.100 dst=10.0.0.50 sport=54321 dport=443
+#                 src=10.0.0.50 dst=192.168.1.100 sport=443 dport=54321
 ```
 
 Each entry stores:
@@ -225,13 +223,13 @@ Each entry stores:
 │                                                                         │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
 │  │  ORIGINAL TUPLE (outgoing packet)                                 │  │
-│  │  src=192.168.1.100  dst=10.0.0.50  sport=54321  dport=8080        │  │
+│  │  src=192.168.1.100  dst=10.0.0.50  sport=54321  dport=443         │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                 │                                       │
 │                                 ▼                                       │
 │  ┌───────────────────────────────────────────────────────────────────┐  │
 │  │  REPLY TUPLE (expected response)                                  │  │
-│  │  src=10.0.0.50  dst=192.168.1.100  sport=8080  dport=54321        │  │
+│  │  src=10.0.0.50  dst=192.168.1.100  sport=443  dport=54321         │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -247,7 +245,7 @@ Each entry stores:
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
 │  Step 1: Original packet                                                │
-│          192.168.1.100:54321 ──────────────► 10.0.0.50:8080             │
+│          192.168.1.100:54321 ──────────────► 10.0.0.50:443              │
 │                                                                         │
 │  Step 2: Conntrack creates entry                                        │
 │          ┌─────────────────────────────────────────────┐                │
@@ -255,7 +253,7 @@ Each entry stores:
 │          └─────────────────────────────────────────────┘                │
 │                                                                         │
 │  Step 3: NAT rewrites source                                            │
-│          203.0.113.1:49152 ───────────────► 10.0.0.50:8080              │
+│          203.0.113.1:49152 ───────────────► 10.0.0.50:443               │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -268,7 +266,7 @@ Each entry stores:
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
 │  Step 1: Response arrives                                               │
-│          10.0.0.50:8080 ──────────────► 203.0.113.1:49152               │
+│          10.0.0.50:443 ──────────────► 203.0.113.1:49152                │
 │                                                                         │
 │  Step 2: Conntrack looks up reply tuple                                 │
 │          ┌─────────────────────────────────────────────┐                │
@@ -276,7 +274,7 @@ Each entry stores:
 │          └─────────────────────────────────────────────┘                │
 │                                                                         │
 │  Step 3: Reverse NAT applied                                            │
-│          10.0.0.50:8080 ──────────────► 192.168.1.100:54321             │
+│          10.0.0.50:443 ──────────────► 192.168.1.100:54321              │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -296,200 +294,167 @@ echo 1000000 > /proc/sys/net/netfilter/nf_conntrack_max
 
 ───────────────────────────────────────────────────────────────────────────────
 
-## 4. Failure Modes
+## 5. Security Considerations
+### Attack Vectors
 
-### Port Exhaustion
+#### Port Prediction & Hijacking
 
-> **Warning**: More outbound connections than available ephemeral ports (default: ~28,000)
-
-**Symptoms:**
-- `EADDRNOTAVAIL` - "Cannot assign requested address"
-- Works at low load, fails under stress
-- High TIME_WAIT count
-
-```bash
-# Check TIME_WAIT accumulation
-ss -tan state time-wait | wc -l
-
-# If > 80% of port range, you're in trouble
-```
-
-**Solutions (in order of preference):**
-
-```
-┌────┬─────────────────────────────────────────────────────────────────────┐
-│ 1  │ CONNECTION POOLING (best)                                           │
-│    │ Reuse existing connections instead of creating new ones             │
-├────┼─────────────────────────────────────────────────────────────────────┤
-│ 2  │ EXPAND PORT RANGE                                                   │
-│    │ echo "1024 65535" > /proc/sys/net/ipv4/ip_local_port_range          │
-├────┼─────────────────────────────────────────────────────────────────────┤
-│ 3  │ ENABLE TCP_TW_REUSE                                                 │
-│    │ echo 1 > /proc/sys/net/ipv4/tcp_tw_reuse                            │
-└────┴─────────────────────────────────────────────────────────────────────┘
-```
-
-───────────────────────────────────────
-
-### Conntrack Table Overflow
-
-> **Warning**: Kernel log shows `nf_conntrack: table full, dropping packet`
-
-**Symptoms:**
-- Random connection failures
-- NAT stops working for new connections
-- `dmesg | grep conntrack` shows errors
-
-**Solutions:**
-
-```bash
-# Increase table size
-echo 1000000 > /proc/sys/net/netfilter/nf_conntrack_max
-
-# Reduce timeouts (default established: 432000 = 5 days!)
-echo 3600 > /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established
-```
-
-───────────────────────────────────────
-
-### Asymmetric Routing
-
-> **Warning**: Request and response take different network paths
-
-**Symptoms:**
-- Packets dropped at firewall
-- One-way traffic visible in tcpdump
-- Stateful devices see responses without matching requests
+If a system uses predictable (sequential) ephemeral port allocation, attackers can guess the next port and inject malicious packets into a connection.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                     ASYMMETRIC ROUTING PROBLEM                          │
+│                      PORT PREDICTION ATTACK                             │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
-│  REQUEST:   Client ──────► Router A ──────► Server                      │
-│                               │                                         │
-│                               ▼                                         │
-│                      (sees SYN packet)                                  │
-│                                                                         │
-│  RESPONSE:  Client ◄────── Router B ◄────── Server                      │
-│                               │                                         │
-│                               ▼                                         │
-│                      (sees SYN-ACK without SYN!)                        │
-│                      (DROPS PACKET!)                                    │
+│  1. Attacker observes: Client uses port 54321                           │
+│  2. Attacker predicts: Next connection will use 54322                   │
+│  3. Attacker injects:  Spoofed packets to port 54322                    │
+│  4. Result:            Hijacked connection or data injection            │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Solutions:**
-- Source-based routing (force responses out same interface)
-- Ensure symmetric network paths
-- For DSR: configure firewalls to understand the pattern
+> **Mitigation**: Modern kernels randomize ephemeral port selection. Akamai's edge servers never expose your origin's port allocation patterns to external attackers.
 
-───────────────────────────────────────────────────────────────────────────────
+───────────────────────────────────────
 
-## 5. Debugging Quick Reference
+#### Port Exhaustion (DoS)
 
-### ss (Socket Statistics)
-
-```bash
-# Connection state summary
-ss -tan | awk '{print $1}' | sort | uniq -c | sort -rn
-
-# TIME_WAIT count
-ss -tan state time-wait | wc -l
-
-# Connections to specific port
-ss -tan '( dport = :8080 )'
-
-# Connections with process info
-ss -tanp | grep ESTAB
-
-# Find port-hungry processes
-ss -tanp state established | awk '{print $6}' | sort | uniq -c | sort -rn
-```
-
-### tcpdump
-
-```bash
-# All traffic to a host
-tcpdump -i any -nn host 10.0.0.50
-
-# Specific port
-tcpdump -i any -nn port 8080
-
-# Only SYN packets (new connections)
-tcpdump -i any -nn 'tcp[tcpflags] & tcp-syn != 0 and tcp[tcpflags] & tcp-ack == 0'
-
-# Only RST packets (connection problems)
-tcpdump -i any -nn 'tcp[tcpflags] & tcp-rst != 0'
-
-# Save to file for Wireshark
-tcpdump -i any -nn -w capture.pcap port 8080
-```
-
-### conntrack
-
-```bash
-# List all entries
-conntrack -L
-
-# Count entries
-conntrack -C
-
-# Watch new connections in real-time
-conntrack -E
-
-# Filter by IP
-conntrack -L -s 192.168.1.100
-
-# Delete entries for an IP (useful for debugging)
-conntrack -D -s 192.168.1.100
-```
-
-### Quick Diagnostic Checklist
-
-```
-┌─────────────────────────────────────┬───────────────────────────────────────┐
-│            SYMPTOM                  │            CHECK THIS                 │
-├─────────────────────────────────────┼───────────────────────────────────────┤
-│ "Cannot assign requested address"   │ ss -tan state time-wait | wc -l       │
-├─────────────────────────────────────┼───────────────────────────────────────┤
-│ "Connection refused" under load     │ ss -tln (is service listening?)       │
-├─────────────────────────────────────┼───────────────────────────────────────┤
-│ Random packet drops                 │ dmesg | grep conntrack                │
-├─────────────────────────────────────┼───────────────────────────────────────┤
-│ Slow connections                    │ ss -tan state syn-sent (stuck?)       │
-├─────────────────────────────────────┼───────────────────────────────────────┤
-│ Response not reaching client        │ tcpdump on both client & server paths │
-└─────────────────────────────────────┴───────────────────────────────────────┘
-```
-
-───────────────────────────────────────────────────────────────────────────────
-
-## Summary
+Attackers flood your infrastructure with connections to exhaust the ephemeral port range, preventing legitimate outbound connections.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                          KEY TAKEAWAYS                                  │
+│                      PORT EXHAUSTION ATTACK                             │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
-│  1. Every hop assigns a new ephemeral source port                       │
-│     └─► The chain must be tracked                                       │
-│                                                                         │
-│  2. Conntrack stores the mapping                                        │
-│     └─► Enables NAT reversal on responses                               │
-│                                                                         │
-│  3. Port exhaustion                                                     │
-│     └─► Caused by too many short-lived connections                      │
-│     └─► Solution: connection pooling                                    │
-│                                                                         │
-│  4. Conntrack overflow                                                  │
-│     └─► Caused by too many concurrent connections                       │
-│     └─► Solution: increase table size                                   │
-│                                                                         │
-│  5. Asymmetric routing                                                  │
-│     └─► Breaks stateful devices                                         │
-│     └─► Solution: ensure symmetric paths                                │
+│  Attacker ─────► Opens thousands of connections                         │
+│                         │                                               │
+│                         ▼                                               │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │  Your Server's Ephemeral Port Pool                              │    │
+│  │  ████████████████████████████████████████░░░░░░ (95% consumed)  │    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│                         │                                               │
+│                         ▼                                               │
+│  Legitimate requests get: EADDRNOTAVAIL                                 │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+> **Mitigation**: Akamai absorbs volumetric attacks at the edge. Their global network handles millions of connections per second, so exhaustion attacks target Akamai's massive capacity—not your limited origin ports.
+
+───────────────────────────────────────
+
+#### Conntrack Table Poisoning
+
+Attackers inject crafted packets to corrupt connection tracking entries, causing traffic redirection or connection failures.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      CONNTRACK POISONING                                │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  Legitimate entry:                                                      │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │ src=10.0.0.5 dst=203.0.113.1 sport=443 dport=54321 → ESTABLISHED│    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│                                                                         │
+│  Attacker sends spoofed RST ──────────────────────────────────────►     │
+│                                                                         │
+│  Corrupted/Deleted entry:                                               │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │ (entry removed or state changed to INVALID)                     │    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│                                                                         │
+│  Result: Legitimate response packets dropped                            │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+> **Mitigation**: Akamai terminates connections at the edge—your origin's conntrack table only sees Akamai's known IP ranges, making spoofing infeasible.
+
+───────────────────────────────────────
+
+#### TIME_WAIT Assassination
+
+Attackers send RST packets to clear TIME_WAIT entries prematurely, enabling connection hijacking through port reuse.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      TIME_WAIT ASSASSINATION                            │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  Normal: Connection closes, enters TIME_WAIT for 60s                    │
+│          (prevents old packets from confusing new connections)          │
+│                                                                         │
+│  Attack:                                                                │
+│  1. Attacker observes connection closing                                │
+│  2. Sends spoofed RST to kill TIME_WAIT early                           │
+│  3. Port becomes available immediately                                  │
+│  4. Attacker opens new connection on same 5-tuple                       │
+│  5. Late packets from original connection get delivered to attacker     │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+> **Mitigation**: RFC 1337 protection (`net.ipv4.tcp_rfc1337=1`) ignores RST packets in TIME_WAIT. Akamai's edge handles connection lifecycle—your origin isn't directly exposed to these attacks.
+
+───────────────────────────────────────
+
+#### Side-Channel Inference
+
+Attackers probe which ephemeral ports are in use to infer information about active connections, aiding reconnaissance.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      PORT SCANNING INFERENCE                            │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  Attacker probes:  "Is port 54321 in use?"                              │
+│                          │                                              │
+│                          ▼                                              │
+│  Response analysis:                                                     │
+│  • RST received     → Port not in use                                   │
+│  • No response      → Port in use (filtered or connected)               │
+│  • ICMP unreachable → Port not listening                                │
+│                          │                                              │
+│                          ▼                                              │
+│  Attacker learns:  Active connections, traffic patterns, timing         │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+> **Mitigation**: Akamai hides your origin entirely. Attackers only see Akamai's edge IPs—your server's port usage is invisible.
+
+### Akamai CDN: Defense in Depth
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    AKAMAI PROTECTION LAYERS                             │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  INTERNET                                                               │
+│     │                                                                   │
+│     ▼                                                                   │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │  AKAMAI EDGE                                                    │    │
+│  │  • Absorbs volumetric attacks (DDoS)                            │    │
+│  │  • WAF blocks malicious payloads                                │    │
+│  │  • Bot Manager stops automation                                 │    │
+│  │  • Hides origin IP/ports                                        │    │
+│  │  • Terminates TLS (no direct client→origin)                     │    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│     │                                                                   │
+│     │  (Only clean, validated traffic)                                  │
+│     ▼                                                                   │
+│  ┌─────────────────────────────────────────────────────────────────┐    │
+│  │  YOUR ORIGIN                                                    │    │
+│  │  • Sees only Akamai IPs (whitelist them)                        │    │
+│  │  • Conntrack tables stay small                                  │    │
+│  │  • Port exhaustion nearly impossible                            │    │
+│  │  • No direct attacker reconnaissance                            │    │
+│  └─────────────────────────────────────────────────────────────────┘    │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
