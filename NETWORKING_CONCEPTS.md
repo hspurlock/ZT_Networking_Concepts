@@ -425,6 +425,91 @@ Attackers probe which ephemeral ports are in use to infer information about acti
 
 > **Mitigation**: Akamai hides your origin entirely. Attackers only see Akamai's edge IPs—your server's port usage is invisible.
 
+---
+
+#### Connection Hijacking
+
+An attacker attempts to inject packets into an existing TCP session by guessing the ephemeral port and TCP sequence numbers.
+
+**What the attacker must guess:**
+
+| Parameter | Difficulty | Notes |
+|-----------|------------|-------|
+| Ephemeral port | 1 in ~28,000 | Randomized on modern systems |
+| TCP sequence number | 1 in ~4 billion | But receive window narrows this |
+| Timing | Connection must be active | Sessions can be short-lived |
+| Source IP | Must spoof correctly | Many networks filter spoofed packets |
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     CONNECTION HIJACKING ATTEMPT                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│   Legitimate Session:                                                   │
+│   Client:54321 ◄─────────────────────────────────────► Server:443       │
+│        │                                                    │           │
+│        │    seq=1000, ack=5000 (actual values)              │           │
+│        │                                                    │           │
+│        │                                                    │           │
+│   Attacker (off-path):                                      │           │
+│        │                                                    │           │
+│        └──── Spoofed packet ────────────────────────────────┘           │
+│              src=Client:54321, dst=Server:443                           │
+│              seq=??? (must guess within window)                         │
+│                                                                         │
+│   Must correctly guess:                                                 │
+│   • Port 54321 (1 in 28,000)                                            │
+│   • Seq ~1000 within receive window (1 in millions)                     │
+│   • That connection is still active                                     │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Difficulty by attacker position:**
+
+| Position | Difficulty | Can See Traffic? | Attack Feasibility |
+|----------|------------|------------------|-------------------|
+| Off-path (internet) | Very Hard | No | Must guess everything blind |
+| Same network segment | Medium | Yes (sniffing) | Can observe ports and seq numbers |
+| On-path (MITM) | Trivial | Yes | Full control, can modify in transit |
+
+---
+
+#### Why TLS Mitigates Injection Attacks
+
+Even if an attacker successfully injects packets into a TCP stream, **TLS makes the attack useless**:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      TLS PROTECTION LAYERS                              │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│   1. ENCRYPTION                                                         │
+│      └─► Attacker can't read payload to understand context              │
+│      └─► Injected data would be random garbage after decryption         │
+│                                                                         │
+│   2. MESSAGE AUTHENTICATION (MAC)                                       │
+│      └─► Each record has cryptographic integrity check                  │
+│      └─► Tampered packets fail MAC verification → connection reset      │
+│                                                                         │
+│   3. SEQUENCE NUMBERS (TLS layer)                                       │
+│      └─► TLS has its own sequence tracking inside encryption            │
+│      └─► Replay/injection detected even if TCP accepts the packet       │
+│                                                                         │
+│   4. HANDSHAKE VERIFICATION                                             │
+│      └─► Both parties prove identity via certificates                   │
+│      └─► Session keys derived from handshake → attacker doesn't have    │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+**Bottom line**: Without the TLS session keys (negotiated during handshake), an attacker can inject TCP packets but **cannot**:
+- Read any data
+- Inject meaningful application data
+- Modify existing data without detection
+
+> **Mitigation**: Akamai terminates TLS at the edge and re-establishes it to your origin. This means attackers face TLS protection on both legs—and Akamai's edge is hardened against protocol-level attacks.
+
 ### Akamai CDN: Defense in Depth
 
 ```
