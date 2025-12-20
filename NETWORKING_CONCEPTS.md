@@ -1,6 +1,6 @@
 # Zero Trust Networking Concepts: Egress & Connection Tracking
 
-───────────────────────────────────────────────────────────────────────────────
+---
 
 ## The Core Question
 
@@ -12,7 +12,7 @@ At each network hop (load balancer, proxy, NAT), **connection tracking (conntrac
 
 
 
-───────────────────────────────────────────────────────────────────────────────
+---
 
 ## 1. TCP Connection Fundamentals
 
@@ -72,7 +72,7 @@ cat /proc/sys/net/ipv4/ip_local_port_range
     Nginx must track that port 54321 maps to 49152 to route the response correctly.
 ```
 
-───────────────────────────────────────────────────────────────────────────────
+---
 
 ## 2. Traffic Flow Through Infrastructure
 
@@ -86,7 +86,7 @@ Major cloud providers offer both L4 and L7 load balancers:
 | **GCP**   | Network Load Balancer       | HTTP(S) Load Balancer |
 | **Azure** | Azure Load Balancer         | Application Gateway |
 
-───────────────────────────────────────
+---
 
 #### L7 Load Balancers (AWS ALB, GCP HTTP LB, Azure App Gateway)
 
@@ -102,9 +102,9 @@ Major cloud providers offer both L4 and L7 load balancers:
 │         │                                  │                            │
 │         ▼                                  ▼                            │
 │   ┌────────────────────┐           ┌──────────────┐                     │
-│   │ TLS Termination    |           │ New TCP      │                     │
-│   │ HTTP Parsing       |           │ Connection   │                     │
-│   │ Path/Host Routing  |           │ Pooling      │                     │
+│   │ TLS Termination    │           │ New TCP      │                     │
+│   │ HTTP Parsing       │           │ Connection   │                     │
+│   │ Path/Host Routing  │           │ Pooling      │                     │
 │   └────────────────────┘           └──────────────┘                     │
 │                                                                         │
 │   Headers added to backend request:                                     │
@@ -117,7 +117,7 @@ Major cloud providers offer both L4 and L7 load balancers:
 
 > **Key Point**: Backend never sees the client's IP directly—it's always in headers. Your app must parse `X-Forwarded-For` to log real client IPs.
 
-───────────────────────────────────────
+---
 
 #### L4 Load Balancers (AWS NLB, GCP Network LB, Azure LB)
 
@@ -148,7 +148,7 @@ Major cloud providers offer both L4 and L7 load balancers:
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-───────────────────────────────────────
+---
 
 #### When to Use L4 vs L7
 
@@ -196,7 +196,7 @@ Major cloud providers offer both L4 and L7 load balancers:
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-───────────────────────────────────────────────────────────────────────────────
+---
 
 ## 3. Connection Tracking & NAT
 
@@ -291,7 +291,7 @@ cat /proc/sys/net/netfilter/nf_conntrack_count  # Current usage
 echo 1000000 > /proc/sys/net/netfilter/nf_conntrack_max
 ```
 
-───────────────────────────────────────────────────────────────────────────────
+---
 
 ## 5. Security Considerations
 ### Attack Vectors
@@ -315,7 +315,7 @@ If a system uses predictable (sequential) ephemeral port allocation, attackers c
 
 > **Mitigation**: Modern kernels randomize ephemeral port selection. Akamai's edge servers never expose your origin's port allocation patterns to external attackers.
 
-───────────────────────────────────────
+---
 
 #### Port Exhaustion (DoS)
 
@@ -342,7 +342,7 @@ Attackers flood your infrastructure with connections to exhaust the ephemeral po
 
 > **Mitigation**: Akamai absorbs volumetric attacks at the edge. Their global network handles millions of connections per second, so exhaustion attacks target Akamai's massive capacity—not your limited origin ports.
 
-───────────────────────────────────────
+---
 
 #### Conntrack Table Poisoning
 
@@ -372,7 +372,7 @@ Attackers inject crafted packets to corrupt connection tracking entries, causing
 
 > **Mitigation**: Akamai terminates connections at the edge—your origin's conntrack table only sees Akamai's known IP ranges, making spoofing infeasible.
 
-───────────────────────────────────────
+---
 
 #### TIME_WAIT Assassination
 
@@ -398,7 +398,7 @@ Attackers send RST packets to clear TIME_WAIT entries prematurely, enabling conn
 
 > **Mitigation**: RFC 1337 protection (`net.ipv4.tcp_rfc1337=1`) ignores RST packets in TIME_WAIT. Akamai's edge handles connection lifecycle—your origin isn't directly exposed to these attacks.
 
-───────────────────────────────────────
+---
 
 #### Side-Channel Inference
 
